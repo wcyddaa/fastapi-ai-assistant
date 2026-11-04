@@ -56,7 +56,8 @@ async def get_model_config(
         params["agentName"] = agent_name
 
     try:
-        async with httpx.AsyncClient(timeout=10.0, headers=INTERNAL_HEADERS) as client:
+        # trust_env=False：避免本机 HTTP_PROXY/HTTPS_PROXY 把 localhost 请求转发出去
+        async with httpx.AsyncClient(timeout=10.0, headers=INTERNAL_HEADERS, trust_env=False) as client:
             resp = await client.get(url, params=params)
             resp.raise_for_status()
             body = resp.json()
@@ -142,7 +143,8 @@ async def get_agent_names(config_type: str = "LLM") -> list[str]:
     params = {"configType": config_type}
 
     try:
-        async with httpx.AsyncClient(timeout=10.0, headers=INTERNAL_HEADERS) as client:
+        # trust_env=False：避免本机 HTTP_PROXY/HTTPS_PROXY 把 localhost 请求转发出去
+        async with httpx.AsyncClient(timeout=10.0, headers=INTERNAL_HEADERS, trust_env=False) as client:
             resp = await client.get(url, params=params)
             resp.raise_for_status()
             body = resp.json()
@@ -173,7 +175,8 @@ async def detect_and_clean_agents(config_type: str = "LLM") -> list[str]:
     if invalid_agents:
         for agent_name in invalid_agents:
             try:
-                async with httpx.AsyncClient(timeout=10.0, headers=INTERNAL_HEADERS) as client:
+                # trust_env=False：避免本机 HTTP_PROXY/HTTPS_PROXY 把 localhost 请求转发出去
+        async with httpx.AsyncClient(timeout=10.0, headers=INTERNAL_HEADERS, trust_env=False) as client:
                     # 删除数据库中不可用的智能体配置
                     list_url = f"{XS_CONFIG_BASE_URL}/api/model-config/by-agent"
                     resp = await client.get(list_url, params={
@@ -215,7 +218,8 @@ async def get_class_agent_config(
     params = {"agentName": agent_name} if agent_name else None
 
     try:
-        async with httpx.AsyncClient(timeout=10.0, headers=INTERNAL_HEADERS) as client:
+        # trust_env=False：避免本机 HTTP_PROXY/HTTPS_PROXY 把 localhost 请求转发出去
+        async with httpx.AsyncClient(timeout=10.0, headers=INTERNAL_HEADERS, trust_env=False) as client:
             resp = await client.get(url, params=params)
             resp.raise_for_status()
             body = resp.json()
@@ -277,7 +281,8 @@ async def get_model_config_by_id(model_config_id: int) -> Optional[Dict[str, Any
     """根据模型配置ID获取详情"""
     url = f"{XS_CONFIG_BASE_URL}/api/model-config/{model_config_id}"
     try:
-        async with httpx.AsyncClient(timeout=10.0, headers=INTERNAL_HEADERS) as client:
+        # trust_env=False：避免本机 HTTP_PROXY/HTTPS_PROXY 把 localhost 请求转发出去
+        async with httpx.AsyncClient(timeout=10.0, headers=INTERNAL_HEADERS, trust_env=False) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             body = resp.json()

@@ -37,8 +37,7 @@ class Settings(BaseSettings):
     # 内部服务令牌（调用 xs-config 内部接口时携带）
     XS_INTERNAL_TOKEN: str = "xingshu-internal-2026"
 
-    # ========== 向量模型配置（xs-config 不可用时的回退） ==========
-    XINGSHU_EMBEDDING_API_KEY: str = ""
+    # 向量模型密钥不落环境变量，统一由 xs-config 内部接口提供
 
     # ========== xs-data 数据服务配置（RAG 检索） ==========
     XS_DATA_BASE_URL: str = "http://localhost:8083"

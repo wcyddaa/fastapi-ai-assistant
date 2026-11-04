@@ -3,7 +3,9 @@
 
 提供统一的模型配置获取接口，支持大语言模型(LLM)和文本转向量(EMBEDDING)两种类型。
 """
+import asyncio
 import logging
+import time
 from typing import Optional, Dict, Any
 
 import httpx
@@ -17,6 +19,21 @@ XS_CONFIG_BASE_URL = settings.XS_CONFIG_BASE_URL
 
 # 内部服务令牌（xs-config 内部接口鉴权）
 INTERNAL_HEADERS = {"X-Internal-Token": settings.XS_INTERNAL_TOKEN}
+
+# 向量模型配置缓存：避免每次请求都访问 xs-config，同时不在进程外暴露密钥
+_EMBEDDING_CACHE_TTL = 300  # 秒
+_embedding_cache: Optional[Dict[str, Any]] = None
+_embedding_cached_at = 0.0
+_embedding_lock = asyncio.Lock()
+
+
+def mask_secret(value: Optional[str]) -> str:
+    """日志中使用的密钥掩码，任何情况下都不输出完整密钥"""
+    if not value:
+        return "<empty>"
+    if len(value) <= 8:
+        return "***"
+    return f"{value[:4]}***{value[-2:]}"
 
 
 async def get_model_config(
@@ -72,19 +89,51 @@ async def get_llm_config(agent_name: str) -> Optional[Dict[str, Any]]:
     return config
 
 
-async def get_embedding_config() -> Optional[Dict[str, Any]]:
-    """获取文本转向量模型配置"""
-    config = await get_model_config("EMBEDDING", "default")
-    if config is None:
-        # 回退到默认配置
-        return {
-            "modelName": "BAAI/bge-m3",
-            "baseUrl": "https://api.siliconflow.cn",
-            "apiKey": settings.XINGSHU_EMBEDDING_API_KEY,
-            "temperature": 0.0,
-            "maxTokens": 0,
+async def get_embedding_config(force_refresh: bool = False) -> Optional[Dict[str, Any]]:
+    """
+    获取文本转向量模型配置（唯一来源：xs-config 的受保护内部接口）。
+
+    密钥不会从环境变量读取，也不会写入日志；结果在进程内缓存 5 分钟。
+    未配置时返回 None，调用方应提示管理员在「模型配置」中填写 EMBEDDING 模型。
+    """
+    global _embedding_cache, _embedding_cached_at
+
+    now = time.monotonic()
+    if not force_refresh and _embedding_cache and now - _embedding_cached_at < _EMBEDDING_CACHE_TTL:
+        return _embedding_cache
+
+    async with _embedding_lock:
+        now = time.monotonic()
+        if not force_refresh and _embedding_cache and now - _embedding_cached_at < _EMBEDDING_CACHE_TTL:
+            return _embedding_cache
+
+        config = await get_model_config("EMBEDDING", "default")
+        if not config:
+            logger.warning("xs-config 未返回 EMBEDDING 配置，请管理员在「模型配置」中填写并发布")
+            return None
+
+        api_key = config.get("apiKey")
+        if not api_key or not str(api_key).strip():
+            logger.warning(
+                "xs-config 中的 EMBEDDING 配置缺少 apiKey（model=%s, baseUrl=%s）",
+                config.get("modelName"), config.get("baseUrl"),
+            )
+            return None
+
+        result = {
+            "modelName": config.get("modelName") or "BAAI/bge-m3",
+            "baseUrl": config.get("baseUrl") or "https://api.siliconflow.cn",
+            "apiKey": api_key,
+            "temperature": config.get("temperature") or 0.0,
+            "maxTokens": config.get("maxTokens") or 0,
         }
-    return config
+        _embedding_cache = result
+        _embedding_cached_at = now
+        logger.info(
+            "已从 xs-config 加载 EMBEDDING 配置: model=%s, baseUrl=%s, apiKey=%s",
+            result["modelName"], result["baseUrl"], mask_secret(api_key),
+        )
+        return result
 
 
 async def get_agent_names(config_type: str = "LLM") -> list[str]:

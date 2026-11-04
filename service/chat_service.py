@@ -1,192 +1,253 @@
-from typing import List, Dict, Optional
-from agent.chat_agent import ChatAgent
-from models.schemas import Message, SessionInfo
-from collections import defaultdict
-import uuid
-from datetime import datetime
+"""
+共享服务层 - 基于 Redis 的会话管理和 Agent 调用
+
+提供两个接口：
+- get_response：支持教学班模式的对话（chat agent），返回纯文本
+- get_structured_response：结构化输出（homework agent），返回 state 中的 introduction + file_content
+"""
+
+import logging
+from typing import List, Optional, Dict, Any
+from langchain_core.messages import HumanMessage, AIMessage
+
+from core import redis as redis_store
+from core.config_client import get_llm_config, get_class_agent_config, report_agent_usage
+from models.schemas import Message
+from agents import get_agent_config
+from agent.tools import make_class_rag_tools, web_search, get_current_time, calculate
+from core.learning_client import log_student_question
+from core.conversation_store import save_user_conversation, update_conversation_answer
+
+logger = logging.getLogger(__name__)
 
 
-class LLMService:
-    def __init__(self):
-        self.agent = ChatAgent()
-        self.histories: Dict[str, List[Message]] = defaultdict(list)
-        self.sessions_meta: Dict[str, dict] = {}
+def _extract_usage_tokens(result: Dict[str, Any]) -> int:
+    """从 LangGraph 执行结果中提取 token 用量，缺失时按字符数粗略估算"""
+    total = 0
+    found = False
+    for msg in result.get("messages") or []:
+        usage = getattr(msg, "usage_metadata", None)
+        if usage:
+            found = True
+            total += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+            continue
+        meta = getattr(msg, "response_metadata", None) or {}
+        token_usage = meta.get("token_usage") or meta.get("usage") or {}
+        if token_usage:
+            found = True
+            total += int(token_usage.get("total_tokens") or 0)
+    if found and total > 0:
+        return total
 
-    def create_session(self) -> str:
-        session_id = str(uuid.uuid4())
-        self.histories[session_id] = []
-        self.sessions_meta[session_id] = {
-            "created_at": datetime.now(),
-            "updated_at": datetime.now(),
-            "message_count": 0
+    messages = result.get("messages") or []
+    if messages:
+        last = messages[-1]
+        content = getattr(last, "content", "") or ""
+        return max(len(str(content)) // 4, 1)
+    return 0
+
+
+def _build_input_messages(history: List[Message], current_message: str, system_prompt: str) -> list:
+    """构建 LangGraph 输入消息列表"""
+    from langchain_core.messages import SystemMessage
+    input_messages = [SystemMessage(content=system_prompt)]
+    for msg in history:
+        if msg.role == "user":
+            input_messages.append(HumanMessage(content=msg.content))
+        elif msg.role == "assistant":
+            input_messages.append(AIMessage(content=msg.content))
+    input_messages.append(HumanMessage(content=current_message))
+    return input_messages
+
+
+def _build_run_config(
+    config: Any,
+    system_prompt: str,
+    session_id: str,
+    agent_type: str,
+    llm_config: Dict[str, Any],
+    tools: list,
+) -> dict:
+    """构建 LangGraph 运行配置"""
+    return {
+        "configurable": {
+            "thread_id": session_id,
+            "tools": tools,
+            "system_prompt": system_prompt,
+            "session_id": session_id,
+            "agent_type": agent_type,
+            "llm_config": llm_config,
         }
-        return session_id
+    }
 
-    def _convert_history_to_dict(self, session_id: str) -> List[dict]:
-        """将 Message 对象转换为字典格式供 Agent 使用"""
-        history_dicts = []
-        for msg in self.histories[session_id]:
-            history_dicts.append({
-                "role": msg.role,
-                "content": msg.content
-            })
-        return history_dicts
 
-    def add_to_history(self, session_id: str, message: Message) -> None:
-        """添加消息到历史记录（用于批量处理中的 assistant 消息）"""
-        if session_id not in self.histories:
-            self.create_session()
+async def _persist_messages(session_id: str, user_message: str, assistant_response: str):
+    """将对话消息持久化到 Redis"""
+    user_msg = Message(role="user", content=user_message)
+    await redis_store.append_message(session_id, user_msg)
+    assistant_msg = Message(role="assistant", content=assistant_response)
+    await redis_store.append_message(session_id, assistant_msg)
 
-        # 确保消息有 message_id
-        if not message.message_id:
-            message.message_id = str(uuid.uuid4())
 
-        # 确保有时间戳
-        if not message.timestamp:
-            message.timestamp = datetime.now()
+async def get_response(
+    agent_type: str,
+    message: str,
+    session_id: str,
+    system_prompt: str,
+    class_id: Optional[int] = None,
+    student_id: Optional[int] = None,
+    student_name: Optional[str] = None,
+    agent_name: Optional[str] = None,
+) -> str:
+    """
+    普通对话响应（chat agent 使用）
 
-        self.histories[session_id].append(message)
+    支持两种模式：
+    - 无 class_id：普通对话，使用默认工具和系统提示词
+    - 有 class_id：教学班模式，使用该教学班教师配置的智能体（含自填 APIKey、模型与限额），
+      并使用班级隔离的RAG工具自动检索该教学班的教材与课件
 
-        # 更新会话元信息
-        if session_id in self.sessions_meta:
-            self.sessions_meta[session_id]["updated_at"] = datetime.now()
-            self.sessions_meta[session_id]["message_count"] = len(self.histories[session_id])
+    返回 LLM 生成的纯文本响应。
+    """
+    config = get_agent_config(agent_type)
 
-    def set_system_prompt(self, session_id: str, content: str) -> None:
-        """设置系统提示（添加到历史记录开头）"""
-        if session_id not in self.histories:
-            self.create_session()
+    # 确定使用的工具和系统提示词
+    tools = config.tools
+    final_system_prompt = system_prompt
+    llm_config = await get_llm_config(agent_type)
+    runtime_config_id: Optional[int] = None
 
-        system_message = Message(
-            role="system",
-            content=content,
-            message_id=str(uuid.uuid4())
+    if class_id is not None:
+        # 教学班模式：必须使用该教学班已启用的问答智能体，不再回退到通用对话
+        logger.info(f"收到教学班对话请求: class_id={class_id}, agent={agent_name}, student_id={student_id}")
+        class_config = await get_class_agent_config(class_id, agent_name)
+        if not class_config:
+            raise ValueError("该教学班未配置可用的问答智能体，请联系教师配置后再提问")
+        agent_type_cfg = str(class_config.get("agentType") or "chat")
+        if agent_type_cfg != "chat":
+            raise ValueError("该实例不是问答智能体，请选择教学班的问答智能体")
+        runtime_config_id = class_config.get("id")
+
+        # 使用教师配置的系统提示词
+        custom_prompt = class_config.get("systemPrompt", "")
+        role_def = class_config.get("roleDefinition", "")
+        if custom_prompt:
+            final_system_prompt = custom_prompt
+            if role_def:
+                final_system_prompt = f"角色：{role_def}\n\n{final_system_prompt}"
+            logger.info(
+                f"教学班 {class_id}: 使用教师配置的提示词, "
+                f"role='{role_def[:30] if role_def else '无'}...', "
+                f"prompt='{custom_prompt[:60]}...'"
+            )
+        else:
+            logger.warning(f"教学班 {class_id}: 配置存在但 systemPrompt 为空，使用默认提示词")
+
+        # 使用教师填写的模型与 API 密钥（不再依赖环境变量）
+        if class_config.get("apiKey"):
+            llm_config = {
+                "modelName": class_config.get("modelName") or llm_config.get("modelName"),
+                "baseUrl": class_config.get("baseUrl") or llm_config.get("baseUrl"),
+                "apiKey": class_config["apiKey"],
+                "temperature": class_config.get("temperature")
+                if class_config.get("temperature") is not None else llm_config.get("temperature"),
+                "maxTokens": class_config.get("maxTokens") or llm_config.get("maxTokens", 4096),
+            }
+            logger.info(f"教学班 {class_id}: 使用教师配置的模型 {llm_config['modelName']}")
+        else:
+            # 兼容旧配置：通过关联模型配置读取
+            model_config = class_config.get("modelConfig")
+            if model_config:
+                llm_config = {
+                    "modelName": model_config.get("modelName", llm_config.get("modelName")),
+                    "baseUrl": model_config.get("baseUrl", llm_config.get("baseUrl")),
+                    "apiKey": model_config.get("apiKey", llm_config.get("apiKey")),
+                    "temperature": model_config.get("temperature", llm_config.get("temperature")),
+                    "maxTokens": model_config.get("maxTokens", llm_config.get("maxTokens", 4096)),
+                }
+            else:
+                logger.warning(f"教学班 {class_id}: 教师未填写 APIKey，回退到默认模型配置")
+
+        # 使用班级隔离的RAG工具：class_id 在服务端固定，模型无法切换到其它教学班
+        tools = [get_current_time, calculate, web_search, *make_class_rag_tools(class_id)]
+
+    graph = config.build_graph_func(tools, final_system_prompt)
+    history = await redis_store.get_messages(session_id)
+
+    input_messages = _build_input_messages(history, message, final_system_prompt)
+    run_config = _build_run_config(config, final_system_prompt, session_id, agent_type, llm_config, tools)
+
+    result = await graph.ainvoke({"messages": input_messages}, run_config)
+
+    response = result["messages"][-1].content if result.get("messages") else ""
+    await _persist_messages(session_id, message, response)
+
+    # 回写教学班智能体 token / 调用次数用量
+    if runtime_config_id:
+        await report_agent_usage(runtime_config_id, _extract_usage_tokens(result))
+
+    # 如果有教学班，记录提问到 xs-learning + Redis 用户对话存储
+    if class_id is not None and student_id is not None:
+        await log_student_question(
+            class_id=class_id,
+            student_id=student_id,
+            student_name=student_name or "",
+            question=message,
+            answer=response,
         )
-
-        # 如果已经有系统消息，替换它
-        for i, msg in enumerate(self.histories[session_id]):
-            if msg.role == "system":
-                self.histories[session_id][i] = system_message
-                return
-
-        # 否则添加到开头
-        self.histories[session_id].insert(0, system_message)
-
-    async def get_response(self, message: str, session_id: str) -> str:
-        if session_id not in self.histories:
-            self.create_session()
-
-        # 获取历史消息（转换为字典格式）
-        history = self._convert_history_to_dict(session_id)
-
-        # 生成用户消息ID
-        user_message_id = str(uuid.uuid4())
-        user_message = Message(
+        # 同时保存到 Redis 用户对话存储（最近20条）
+        await save_user_conversation(
+            user_id=student_id,
             role="user",
             content=message,
-            message_id=user_message_id
+            class_id=class_id,
+            student_name=student_name or "",
         )
-        self.histories[session_id].append(user_message)
-
-        # 调用 agent，传入历史记录
-        response = await self.agent.get_response_with_history(message, history)
-
-        # 生成助手消息ID
-        assistant_message_id = str(uuid.uuid4())
-        assistant_message = Message(
-            role="assistant",
-            content=response,
-            message_id=assistant_message_id
+        await update_conversation_answer(
+            user_id=student_id,
+            question=message,
+            answer=response,
+            class_id=class_id,
+            student_name=student_name or "",
         )
-        self.histories[session_id].append(assistant_message)
 
-        # 更新会话元信息
-        if session_id in self.sessions_meta:
-            self.sessions_meta[session_id]["updated_at"] = datetime.now()
-            self.sessions_meta[session_id]["message_count"] = len(self.histories[session_id])
+    return response
 
-        return response
 
-    def get_conversation_history(self, session_id: str, limit: Optional[int] = None, offset: int = 0) -> List[Message]:
-        """获取会话历史"""
-        messages = self.histories.get(session_id, [])
+async def get_structured_response(
+    agent_type: str,
+    message: str,
+    session_id: str,
+    system_prompt: str,
+) -> Dict[str, str]:
+    """
+    结构化响应（homework agent 使用）
 
-        if limit is not None:
-            start = offset
-            end = offset + limit
-            messages = messages[start:end]
+    从 state 中提取 introduction 和 file_content。
+    单智能体在一次调用中同时生成两者。
+    """
+    config = get_agent_config(agent_type)
+    graph = config.build_graph_func(config.tools, system_prompt)
 
-        return messages
+    llm_config = await get_llm_config(agent_type)
+    history = await redis_store.get_messages(session_id)
 
-    def get_message_count(self, session_id: str) -> int:
-        return len(self.histories.get(session_id, []))
+    input_messages = _build_input_messages(history, message, system_prompt)
+    run_config = _build_run_config(config, system_prompt, session_id, agent_type, llm_config, config.tools)
 
-    def get_last_message_id(self, session_id: str) -> Optional[str]:
-        messages = self.histories.get(session_id, [])
-        if messages:
-            return messages[-1].message_id
-        return None
+    result = await graph.ainvoke({"messages": input_messages}, run_config)
 
-    def clear_conversation(self, session_id: str):
-        if session_id in self.histories:
-            self.histories[session_id] = []
-            if session_id in self.sessions_meta:
-                self.sessions_meta[session_id]["message_count"] = 0
-                self.sessions_meta[session_id]["updated_at"] = datetime.now()
+    introduction = result.get("introduction", "")
+    file_content = result.get("file_content", "")
 
-    def delete_session(self, session_id: str) -> bool:
-        if session_id in self.histories:
-            del self.histories[session_id]
-            if session_id in self.sessions_meta:
-                del self.sessions_meta[session_id]
-            return True
-        return False
+    if not introduction and result.get("messages"):
+        introduction = result["messages"][-1].content
 
-    def delete_message(self, session_id: str, message_id: str) -> bool:
-        if session_id not in self.histories:
-            return False
+    await _persist_messages(session_id, message, introduction)
 
-        messages = self.histories[session_id]
-        initial_length = len(messages)
-
-        self.histories[session_id] = [msg for msg in messages if msg.message_id != message_id]
-
-        if len(self.histories[session_id]) < initial_length:
-            if session_id in self.sessions_meta:
-                self.sessions_meta[session_id]["message_count"] = len(self.histories[session_id])
-                self.sessions_meta[session_id]["updated_at"] = datetime.now()
-            return True
-
-        return False
-
-    def get_session_info(self, session_id: str) -> Optional[dict]:
-        if session_id not in self.histories:
-            return None
-
-        meta = self.sessions_meta.get(session_id, {})
-        return {
-            "session_id": session_id,
-            "created_at": meta.get("created_at", datetime.now()),
-            "updated_at": meta.get("updated_at", datetime.now()),
-            "message_count": len(self.histories[session_id])
-        }
-
-    def get_all_sessions(self, page: int = 1, page_size: int = 20) -> List[dict]:
-        sessions = []
-        for session_id, messages in self.histories.items():
-            meta = self.sessions_meta.get(session_id, {})
-            sessions.append({
-                "session_id": session_id,
-                "created_at": meta.get("created_at", datetime.now()),
-                "updated_at": meta.get("updated_at", datetime.now()),
-                "message_count": len(messages)
-            })
-
-        sessions.sort(key=lambda x: x["updated_at"], reverse=True)
-
-        start = (page - 1) * page_size
-        end = start + page_size
-        return sessions[start:end]
-
-    def get_session_count(self) -> int:
-        return len(self.histories)
+    return {
+        "introduction": introduction,
+        "file_content": file_content,
+        "file_type": result.get("file_type", "md"),
+        "filename": result.get("filename", "作业.md"),
+    }

@@ -16,6 +16,13 @@ class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, description="用户消息内容")
     session_id: Optional[str] = Field(None, description="会话ID，可选")
     stream: bool = Field(False, description="是否流式输出")
+    start_page: Optional[int] = Field(None, description="指定教材起始页码")
+    end_page: Optional[int] = Field(None, description="指定教材结束页码")
+    textbook_id: Optional[str] = Field(None, description="指定教材ID")
+    class_id: Optional[int] = Field(None, description="教学班ID，选择后按班级隔离知识库并使用教师配置的提示词")
+    agent_name: Optional[str] = Field(None, description="教学班智能体名称，为空时使用该教学班默认智能体")
+    student_id: Optional[int] = Field(None, description="学生ID，用于记录提问")
+    student_name: Optional[str] = Field(None, description="学生姓名，用于记录提问")
 
 
 class BatchChatRequest(BaseModel):
@@ -27,6 +34,7 @@ class BatchChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     """聊天响应数据模型"""
     response: str = Field(..., description="AI返回的响应内容")
+    markdown_content: Optional[str] = Field(None, description="AI返回的Markdown附件内容")
     session_id: str = Field(..., description="会话ID")
     message_id: Optional[str] = Field(None, description="响应消息ID")
     timestamp: datetime = Field(default_factory=datetime.now, description="响应时间戳")

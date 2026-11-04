@@ -176,7 +176,7 @@ async def detect_and_clean_agents(config_type: str = "LLM") -> list[str]:
         for agent_name in invalid_agents:
             try:
                 # trust_env=False：避免本机 HTTP_PROXY/HTTPS_PROXY 把 localhost 请求转发出去
-        async with httpx.AsyncClient(timeout=10.0, headers=INTERNAL_HEADERS, trust_env=False) as client:
+                async with httpx.AsyncClient(timeout=10.0, headers=INTERNAL_HEADERS, trust_env=False) as client:
                     # 删除数据库中不可用的智能体配置
                     list_url = f"{XS_CONFIG_BASE_URL}/api/model-config/by-agent"
                     resp = await client.get(list_url, params={
@@ -271,7 +271,7 @@ async def report_agent_usage(config_id: int, tokens: int) -> None:
         return
     url = f"{XS_CONFIG_BASE_URL}/api/agent-class-config/{config_id}/usage"
     try:
-        async with httpx.AsyncClient(timeout=5.0, headers=INTERNAL_HEADERS) as client:
+        async with httpx.AsyncClient(timeout=5.0, headers=INTERNAL_HEADERS, trust_env=False) as client:
             await client.post(url, json={"tokens": max(int(tokens), 0)})
     except Exception as e:
         logger.warning(f"上报智能体用量失败(id={config_id}): {e}")

@@ -11,14 +11,13 @@ import logging
 import os
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
-from typing import Optional, List
+from typing import Optional
 from pydantic import BaseModel
 
 from models.schemas import (
     ChatRequest,
     ChatResponse,
     HistoryResponse,
-    DeleteMessageRequest,
     SessionInfo,
 )
 from core import redis as redis_store

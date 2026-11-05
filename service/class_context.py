@@ -139,11 +139,3 @@ def get_class_profile(class_id: int) -> Dict[str, Any]:
         f"教材={len(textbooks)}, 课程={len(profile['courses'])}"
     )
     return profile
-
-
-def invalidate_class_profile(class_id: Optional[int] = None) -> None:
-    """清除教学班上下文缓存（教学班增减学生/教材后可调用）"""
-    if class_id is None:
-        _profile_cache.clear()
-    else:
-        _profile_cache.pop(class_id, None)

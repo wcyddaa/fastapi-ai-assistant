@@ -8,6 +8,7 @@
 
 import asyncio
 import logging
+import re
 from typing import List, Optional, Dict, Any
 from langchain_core.messages import HumanMessage, AIMessage
 
@@ -15,18 +16,54 @@ from core import redis as redis_store
 from core.config_client import get_llm_config, get_class_agent_config, report_agent_usage
 from models.schemas import Message
 from agents import get_agent_config
-from agent.tools import (
-    make_class_rag_tools,
-    retrieve_class_knowledge,
-    get_current_time,
-    calculate,
-)
+from agent.tools import make_class_rag_tools, get_current_time, calculate
 from core.learning_client import log_student_question
 from core.conversation_store import save_user_conversation, update_conversation_answer
 from service.class_context import get_class_profile
-from service.prompt_builder import build_class_system_prompt, format_knowledge_block
+from service.prompt_builder import build_class_system_prompt
 
 logger = logging.getLogger(__name__)
+
+# 从检索工具输出里解析「教材：《XXX》第 N 页 / 第 N-M 页」
+_SOURCE_PATTERN = re.compile(
+    r"教材：《(?P<title>[^》]+)》\s*第\s*(?P<start>\d+)\s*(?:[-–~]\s*(?P<end>\d+))?\s*页"
+)
+
+
+def _extract_sources_from_messages(messages: List[Any]) -> List[Dict[str, Any]]:
+    """从工具返回内容中提取教材出处，供前端展示引用来源"""
+    sources: List[Dict[str, Any]] = []
+    seen = set()
+    for msg in messages:
+        # 只关心工具消息
+        if msg.__class__.__name__ != "ToolMessage":
+            continue
+        content = getattr(msg, "content", "") or ""
+        for m in _SOURCE_PATTERN.finditer(str(content)):
+            title = m.group("title")
+            start = int(m.group("start"))
+            end = int(m.group("end") or start)
+            key = (title, start, end)
+            if key in seen:
+                continue
+            seen.add(key)
+            sources.append({
+                "textbookTitle": title,
+                "startPage": start,
+                "endPage": end,
+            })
+    return sources
+
+
+def _tool_returned_nothing(messages: List[Any]) -> bool:
+    """判断本轮是否调用过检索且没有命中"""
+    for msg in messages:
+        if msg.__class__.__name__ != "ToolMessage":
+            continue
+        content = str(getattr(msg, "content", "") or "")
+        if "未检索到" in content:
+            return True
+    return False
 
 
 def _extract_usage_tokens(result: Dict[str, Any]) -> int:
@@ -114,10 +151,10 @@ async def get_response(
     - 无 class_id：普通对话，使用默认工具和系统提示词
     - 有 class_id：教学班模式
         1. 读取教师的智能体实例配置（模型、密钥、限额、自定义提示词）
-        2. 聚合教学班上下文（班级、人数、学生、教材、课程）
-        3. RAG 先行检索本班教材，把命中片段直接注入本轮输入
-        4. 按「基础规则 + 教师角色 + 班级事实」分层组装系统提示词
-      这样即使模型没有主动调用检索工具，也一定有教材依据可用，避免凭空编造。
+        2. 聚合教学班上下文（班级、人数、学生、教材名称与目录摘要、课程）
+        3. 按「基础规则 + 教师角色 + 班级事实」分层组装系统提示词
+        4. 不做预检索：由模型判断问题是否涉及教材内容，需要时再调用检索工具
+      这样开场只"知道有这本教材、大概讲什么"，不会一上来就把教材片段塞进上下文。
 
     Returns:
         {"response": str, "warning": Optional[str], "sources": List[dict]}
@@ -169,38 +206,14 @@ async def get_response(
                 logger.warning(f"教学班 {class_id}: 教师未填写 APIKey，回退到默认模型配置")
 
         # 1) 聚合教学班上下文（同步 IO 放到线程池，避免阻塞事件循环）
+        #    只包含班级/学生/教材名称与目录摘要，不含教材正文
         profile = await asyncio.to_thread(get_class_profile, class_id)
 
-        # 2) RAG 先行：先检索再提问，保证模型拿到教材依据
-        knowledge = await retrieve_class_knowledge(class_id, message, top_k=6)
-        sources = [
-            {
-                "textbookId": r.get("textbookId"),
-                "textbookTitle": r.get("textbookTitle"),
-                "startPage": r.get("startPage"),
-                "endPage": r.get("endPage"),
-                "score": round(float(r.get("score") or 0), 4),
-            }
-            for r in knowledge
-        ]
+        if not profile.get("textbooks"):
+            warning = "当前教学班未绑定教材，教材类问题将基于通用知识回答"
 
-        if not knowledge:
-            if profile.get("textbooks"):
-                warning = "本班教材中未检索到与问题直接相关的内容，回答中已标注通用知识部分"
-            else:
-                warning = "当前教学班未绑定教材，本次回答基于通用知识"
-            logger.warning(
-                f"教学班 {class_id}: 教材检索无命中, 教材数={len(profile.get('textbooks') or [])}"
-            )
-        else:
-            page_ranges = [
-                "{}-{}".format(r.get("startPage"), r.get("endPage")) for r in knowledge[:3]
-            ]
-            logger.info(
-                f"教学班 {class_id}: 教材检索命中 {len(knowledge)} 段, 页码范围={page_ranges}"
-            )
-
-        # 3) 分层提示词：基础规则始终生效，教师提示词作为追加人设
+        # 2) 分层提示词：基础规则始终生效，教师提示词作为追加人设
+        #    检索交由模型按需触发（教材类问题必须先调用检索工具）
         final_system_prompt = build_class_system_prompt(
             base_prompt=system_prompt,
             profile=profile,
@@ -209,9 +222,6 @@ async def get_response(
             has_tools=True,
             student_name=student_name,
         )
-
-        # 4) 检索结果只注入本轮输入，不写入历史，避免污染后续会话
-        llm_message = f"{format_knowledge_block(message, knowledge)}\n\n【学生提问】\n{message}"
 
         # 使用班级隔离的 RAG 工具：class_id 在服务端固定，模型无法切换到其它教学班
         tools = [get_current_time, calculate, *make_class_rag_tools(class_id)]
@@ -227,6 +237,14 @@ async def get_response(
     result = await graph.ainvoke({"messages": input_messages}, run_config)
 
     response = result["messages"][-1].content if result.get("messages") else ""
+
+    # 教学班模式：从检索工具输出中回填引用来源与提示
+    if class_id is not None:
+        all_messages = result.get("messages") or []
+        sources = _extract_sources_from_messages(all_messages)
+        if not warning and _tool_returned_nothing(all_messages):
+            warning = "本班教材中未检索到与问题直接相关的内容，回答已标注为通用知识"
+
     # 历史里保存学生原始问题，不保存注入的检索块
     await _persist_messages(session_id, message, response)
 

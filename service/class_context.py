@@ -80,6 +80,14 @@ def _fetch_class_textbooks(class_id: int) -> List[Dict[str, Any]]:
     return textbooks
 
 
+def _fetch_textbook_outline(textbook_id: str) -> List[str]:
+    """教材目录摘要（解析目录页得到的章节标题），失败返回空列表"""
+    data = _api_get(f"{settings.XS_DATA_BASE_URL}/api/textbooks/{textbook_id}/outline", timeout=15.0)
+    if not data:
+        return []
+    return [c for c in (data.get("chapters") or []) if c]
+
+
 def get_class_profile(class_id: int) -> Dict[str, Any]:
     """
     获取教学班完整上下文（带 60 秒缓存）
@@ -100,6 +108,9 @@ def get_class_profile(class_id: int) -> Dict[str, Any]:
     students = _fetch_class_students(class_id)
     courses = _fetch_class_courses(class_id)
     textbooks = _fetch_class_textbooks(class_id)
+    # 附带目录摘要，让智能体在对话开始时就了解教材大致内容
+    for tb in textbooks:
+        tb["chapters"] = _fetch_textbook_outline(tb["id"])
 
     profile = {
         "classId": class_id,

@@ -31,12 +31,23 @@ class BatchChatRequest(BaseModel):
     session_id: Optional[str] = Field(None, description="会话ID，可选")
 
 
+class SourceRef(BaseModel):
+    """回答引用的教材出处"""
+    textbookId: Optional[str] = Field(None, description="教材ID")
+    textbookTitle: Optional[str] = Field(None, description="教材名称")
+    startPage: Optional[int] = Field(None, description="起始页码")
+    endPage: Optional[int] = Field(None, description="结束页码")
+    score: Optional[float] = Field(None, description="相似度分数")
+
+
 class ChatResponse(BaseModel):
     """聊天响应数据模型"""
     response: str = Field(..., description="AI返回的响应内容")
     markdown_content: Optional[str] = Field(None, description="AI返回的Markdown附件内容")
     session_id: str = Field(..., description="会话ID")
     message_id: Optional[str] = Field(None, description="响应消息ID")
+    warning: Optional[str] = Field(None, description="提示信息（如教材检索未命中，不影响生成结果）")
+    sources: Optional[List[SourceRef]] = Field(None, description="本次回答引用的教材页码来源")
     timestamp: datetime = Field(default_factory=datetime.now, description="响应时间戳")
 
 

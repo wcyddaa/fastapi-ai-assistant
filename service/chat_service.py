@@ -2,10 +2,11 @@
 共享服务层 - 基于 Redis 的会话管理和 Agent 调用
 
 提供两个接口：
-- get_response：支持教学班模式的对话（chat agent），返回纯文本
+- get_response：支持教学班模式的对话（chat agent），返回回答文本、提示与引用来源
 - get_structured_response：结构化输出（homework agent），返回 state 中的 introduction + file_content
 """
 
+import asyncio
 import logging
 from typing import List, Optional, Dict, Any
 from langchain_core.messages import HumanMessage, AIMessage
@@ -14,9 +15,16 @@ from core import redis as redis_store
 from core.config_client import get_llm_config, get_class_agent_config, report_agent_usage
 from models.schemas import Message
 from agents import get_agent_config
-from agent.tools import make_class_rag_tools, web_search, get_current_time, calculate
+from agent.tools import (
+    make_class_rag_tools,
+    retrieve_class_knowledge,
+    get_current_time,
+    calculate,
+)
 from core.learning_client import log_student_question
 from core.conversation_store import save_user_conversation, update_conversation_answer
+from service.class_context import get_class_profile
+from service.prompt_builder import build_class_system_prompt, format_knowledge_block
 
 logger = logging.getLogger(__name__)
 
@@ -98,24 +106,31 @@ async def get_response(
     student_id: Optional[int] = None,
     student_name: Optional[str] = None,
     agent_name: Optional[str] = None,
-) -> str:
+) -> Dict[str, Any]:
     """
     普通对话响应（chat agent 使用）
 
     支持两种模式：
     - 无 class_id：普通对话，使用默认工具和系统提示词
-    - 有 class_id：教学班模式，使用该教学班教师配置的智能体（含自填 APIKey、模型与限额），
-      并使用班级隔离的RAG工具自动检索该教学班的教材与课件
+    - 有 class_id：教学班模式
+        1. 读取教师的智能体实例配置（模型、密钥、限额、自定义提示词）
+        2. 聚合教学班上下文（班级、人数、学生、教材、课程）
+        3. RAG 先行检索本班教材，把命中片段直接注入本轮输入
+        4. 按「基础规则 + 教师角色 + 班级事实」分层组装系统提示词
+      这样即使模型没有主动调用检索工具，也一定有教材依据可用，避免凭空编造。
 
-    返回 LLM 生成的纯文本响应。
+    Returns:
+        {"response": str, "warning": Optional[str], "sources": List[dict]}
     """
     config = get_agent_config(agent_type)
 
-    # 确定使用的工具和系统提示词
     tools = config.tools
     final_system_prompt = system_prompt
     llm_config = await get_llm_config(agent_type)
     runtime_config_id: Optional[int] = None
+    warning: Optional[str] = None
+    sources: List[Dict[str, Any]] = []
+    llm_message = message
 
     if class_id is not None:
         # 教学班模式：必须使用该教学班已启用的问答智能体，不再回退到通用对话
@@ -127,21 +142,6 @@ async def get_response(
         if agent_type_cfg != "chat":
             raise ValueError("该实例不是问答智能体，请选择教学班的问答智能体")
         runtime_config_id = class_config.get("id")
-
-        # 使用教师配置的系统提示词
-        custom_prompt = class_config.get("systemPrompt", "")
-        role_def = class_config.get("roleDefinition", "")
-        if custom_prompt:
-            final_system_prompt = custom_prompt
-            if role_def:
-                final_system_prompt = f"角色：{role_def}\n\n{final_system_prompt}"
-            logger.info(
-                f"教学班 {class_id}: 使用教师配置的提示词, "
-                f"role='{role_def[:30] if role_def else '无'}...', "
-                f"prompt='{custom_prompt[:60]}...'"
-            )
-        else:
-            logger.warning(f"教学班 {class_id}: 配置存在但 systemPrompt 为空，使用默认提示词")
 
         # 使用教师填写的模型与 API 密钥（不再依赖环境变量）
         if class_config.get("apiKey"):
@@ -168,18 +168,66 @@ async def get_response(
             else:
                 logger.warning(f"教学班 {class_id}: 教师未填写 APIKey，回退到默认模型配置")
 
-        # 使用班级隔离的RAG工具：class_id 在服务端固定，模型无法切换到其它教学班
-        tools = [get_current_time, calculate, web_search, *make_class_rag_tools(class_id)]
+        # 1) 聚合教学班上下文（同步 IO 放到线程池，避免阻塞事件循环）
+        profile = await asyncio.to_thread(get_class_profile, class_id)
+
+        # 2) RAG 先行：先检索再提问，保证模型拿到教材依据
+        knowledge = await retrieve_class_knowledge(class_id, message, top_k=6)
+        sources = [
+            {
+                "textbookId": r.get("textbookId"),
+                "textbookTitle": r.get("textbookTitle"),
+                "startPage": r.get("startPage"),
+                "endPage": r.get("endPage"),
+                "score": round(float(r.get("score") or 0), 4),
+            }
+            for r in knowledge
+        ]
+
+        if not knowledge:
+            if profile.get("textbooks"):
+                warning = "本班教材中未检索到与问题直接相关的内容，回答中已标注通用知识部分"
+            else:
+                warning = "当前教学班未绑定教材，本次回答基于通用知识"
+            logger.warning(
+                f"教学班 {class_id}: 教材检索无命中, 教材数={len(profile.get('textbooks') or [])}"
+            )
+        else:
+            page_ranges = [
+                "{}-{}".format(r.get("startPage"), r.get("endPage")) for r in knowledge[:3]
+            ]
+            logger.info(
+                f"教学班 {class_id}: 教材检索命中 {len(knowledge)} 段, 页码范围={page_ranges}"
+            )
+
+        # 3) 分层提示词：基础规则始终生效，教师提示词作为追加人设
+        final_system_prompt = build_class_system_prompt(
+            base_prompt=system_prompt,
+            profile=profile,
+            teacher_prompt=class_config.get("systemPrompt") or "",
+            role_definition=class_config.get("roleDefinition") or "",
+            has_tools=True,
+            student_name=student_name,
+        )
+
+        # 4) 检索结果只注入本轮输入，不写入历史，避免污染后续会话
+        llm_message = f"{format_knowledge_block(message, knowledge)}\n\n【学生提问】\n{message}"
+
+        # 使用班级隔离的 RAG 工具：class_id 在服务端固定，模型无法切换到其它教学班
+        tools = [get_current_time, calculate, *make_class_rag_tools(class_id)]
 
     graph = config.build_graph_func(tools, final_system_prompt)
     history = await redis_store.get_messages(session_id)
 
-    input_messages = _build_input_messages(history, message, final_system_prompt)
-    run_config = _build_run_config(config, final_system_prompt, session_id, agent_type, llm_config, tools)
+    input_messages = _build_input_messages(history, llm_message, final_system_prompt)
+    run_config = _build_run_config(
+        config, final_system_prompt, session_id, agent_type, llm_config, tools
+    )
 
     result = await graph.ainvoke({"messages": input_messages}, run_config)
 
     response = result["messages"][-1].content if result.get("messages") else ""
+    # 历史里保存学生原始问题，不保存注入的检索块
     await _persist_messages(session_id, message, response)
 
     # 回写教学班智能体 token / 调用次数用量
@@ -211,7 +259,7 @@ async def get_response(
             student_name=student_name or "",
         )
 
-    return response
+    return {"response": response, "warning": warning, "sources": sources}
 
 
 async def get_structured_response(

@@ -38,7 +38,7 @@ async def send_message(request: ChatRequest):
             session_id = await redis_store.create_session()
 
         agent_config = get_agent_config("chat")
-        response = await get_response(
+        result = await get_response(
             agent_type="chat",
             message=request.message,
             session_id=session_id,
@@ -52,9 +52,11 @@ async def send_message(request: ChatRequest):
         last_id = await redis_store.get_last_message_id(session_id)
 
         return ChatResponse(
-            response=response,
+            response=result["response"],
             session_id=session_id,
             message_id=last_id,
+            warning=result.get("warning"),
+            sources=result.get("sources") or None,
         )
     except HTTPException:
         raise
@@ -78,7 +80,7 @@ async def send_batch_messages(request: BatchChatRequest):
 
         for message in request.messages:
             if message.role == "user":
-                response = await get_response(
+                result = await get_response(
                     agent_type="chat",
                     message=message.content,
                     session_id=session_id,
@@ -86,9 +88,11 @@ async def send_batch_messages(request: BatchChatRequest):
                 )
                 last_id = await redis_store.get_last_message_id(session_id)
                 responses.append(ChatResponse(
-                    response=response,
+                    response=result["response"],
                     session_id=session_id,
                     message_id=last_id,
+                    warning=result.get("warning"),
+                    sources=result.get("sources") or None,
                 ))
             elif message.role == "assistant":
                 await redis_store.append_message(session_id, message)

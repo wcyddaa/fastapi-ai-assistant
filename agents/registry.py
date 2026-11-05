@@ -24,15 +24,8 @@ def _init_chat_agent():
         tools=[get_current_time, calculate, search_knowledge_base, web_search],
         system_prompt=(
             "你是江苏大学AI通识课助教。\n"
-            "你拥有以下能力：\n"
-            "1. 教材知识库检索工具（search_knowledge_base）：当用户询问与教材内容相关的问题时，"
-            "请主动使用此工具检索相关教材内容，并基于检索结果回答用户的问题。"
-            "检索结果会包含教材名称和页码，回答时请引用具体位置。\n"
-            "2. 联网搜索工具（web_search）：当用户询问教材外的实时信息、最新资讯时，"
-            "请使用此工具进行联网搜索。\n"
-            "重要规则：\n"
-            "- 如果教材检索结果为空，请不要说'未检测到教材'或'没有找到教材'，直接基于通用知识回答\n"
-            "- 回答应简洁、准确、有参考价值。"
+            "你拥有教材知识库检索工具（search_knowledge_base）与联网搜索工具（web_search）。\n"
+            "回答教材相关问题时应先检索再作答，并在回答中标注教材名称与页码。"
         ),
     )
     register_agent(config)

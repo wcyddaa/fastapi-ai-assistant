@@ -25,7 +25,7 @@ from core import redis as redis_store
 from service.chat_service import get_structured_response
 from agents import get_agent_config
 from agent.tools.rag_tool import search_knowledge_base
-from agent.tools.class_rag_tool import _get_class_textbooks
+from agent.tools.class_rag_tool import retrieve_class_knowledge, format_knowledge_results
 
 logger = logging.getLogger(__name__)
 
@@ -62,41 +62,44 @@ async def generate_homework(request: ChatRequest):
             message += f"\n\n【教材页数范围：第 {start} 页 至 第 {end} 页】"
 
         # ========== 关键：先检索教材内容，再让 LLM 基于教材生成 ==========
-        textbook_ids = []
+        warning = None
+        knowledge_parts = []
+
         if request.textbook_id:
-            textbook_ids = [request.textbook_id]
+            # 指定教材：沿用通用检索工具（支持页数范围）
+            try:
+                knowledge = await search_knowledge_base.ainvoke({
+                    "query": request.message,
+                    "textbook_id": request.textbook_id,
+                    "top_k": 8,
+                    "min_score": 0.3,
+                    "start_page": request.start_page,
+                    "end_page": request.end_page,
+                })
+                if knowledge and "未找到" not in knowledge:
+                    knowledge_parts.append(knowledge)
+                else:
+                    warning = "教材检索未命中，本次作业基于通用知识生成，请核对内容"
+            except Exception as e:
+                logger.warning(f"[homework] 教材 {request.textbook_id} 检索失败: {e}")
+                warning = "教材检索失败，本次作业基于通用知识生成，请核对内容"
         elif request.class_id is not None:
-            # 通过教学班获取关联教材
-            textbooks = await _get_class_textbooks(request.class_id)
-            textbook_ids = [t["textbookId"] for t in textbooks]
-            logger.info(f"[homework] class_id={request.class_id} -> 教材: {textbook_ids}")
-
-        if textbook_ids:
-            all_knowledge_parts = []
-            for tid in textbook_ids:
-                try:
-                    knowledge = await search_knowledge_base.ainvoke({
-                        "query": request.message,
-                        "textbook_id": tid,
-                        "top_k": 8,
-                        "min_score": 0.3,
-                        "start_page": request.start_page,
-                        "end_page": request.end_page,
-                    })
-                    if knowledge and "未找到" not in knowledge:
-                        all_knowledge_parts.append(knowledge)
-                    logger.info(f"[homework] 教材 {tid} 检索完成, 结果长度={len(knowledge) if knowledge else 0}")
-                except Exception as e:
-                    logger.warning(f"[homework] 教材 {tid} 检索失败: {e}")
-
-            if all_knowledge_parts:
-                message += "\n\n【以下是从教材中检索到的相关内容，请严格基于这些内容生成作业，不要使用教材外的知识：】\n"
-                message += "\n---\n".join(all_knowledge_parts)
-                logger.info(f"[homework] 已注入教材内容到 prompt, 教材数={len(textbook_ids)}")
+            # 教学班：复用班级隔离检索，教材名称以教材库为准
+            results = await retrieve_class_knowledge(
+                request.class_id, request.message, top_k=8, min_score=0.3
+            )
+            if results:
+                knowledge_parts.append(format_knowledge_results(results, ""))
             else:
-                logger.warning(f"[homework] 教材检索无结果, textbook_ids={textbook_ids}")
+                warning = "本班教材中未检索到相关内容，本次作业基于通用知识生成，请核对内容"
+            logger.info(f"[homework] class_id={request.class_id} 教材命中 {len(results)} 段")
         else:
-            logger.warning(f"[homework] 未获取到教材ID, textbook_id={request.textbook_id}, class_id={request.class_id}")
+            warning = "当前教学班未绑定教材，本次作业基于通用知识生成，请核对内容"
+
+        if knowledge_parts:
+            message += "\n\n【以下是从教材中检索到的相关内容，请严格基于这些内容生成作业，不要使用教材外的知识：】\n"
+            message += "\n---\n".join(p for p in knowledge_parts if p)
+            logger.info(f"[homework] 已注入教材内容到 prompt, 片段数={len(knowledge_parts)}")
 
         agent_config = get_agent_config("homework")
         result = await get_structured_response(
@@ -113,6 +116,7 @@ async def generate_homework(request: ChatRequest):
             markdown_content=result["file_content"],
             session_id=session_id,
             message_id=last_id,
+            warning=warning,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

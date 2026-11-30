@@ -27,3 +27,6 @@ class AgentState(MessagesState):
 
     # 会话 ID（用于 Redis 存储）
     session_id: str = ""
+
+    # 降级标记（如结构化输出失败退回纯文本），供上层提示用户
+    degraded: List[str] = []

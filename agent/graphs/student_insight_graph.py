@@ -16,6 +16,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from core.config import settings
+from core.discovery import service_url
 from core.conversation_store import get_recent_conversations
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,7 @@ async def load_ability_data(state: StudentInsightState) -> dict:
     """从 xs-learning 加载能力图谱数据"""
     student_id = state["student_id"]
     class_id = state.get("class_id", 0)
-    url = f"{settings.XS_LEARNING_BASE_URL}/api/student-data/{student_id}/full"
+    url = f"{service_url('xs-learning')}/api/student-data/{student_id}/full"
     params = {"classId": class_id} if class_id else {}
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
@@ -60,7 +61,7 @@ async def load_homework_data(state: StudentInsightState) -> dict:
     """从 xs-exam 加载作业数据"""
     student_id = state["student_id"]
     class_id = state.get("class_id", 0)
-    url = f"{settings.XS_EXAM_BASE_URL}/api/homework/students"
+    url = f"{service_url('xs-exam')}/api/homework/students"
     params = {"studentId": student_id}
     if class_id:
         params["classId"] = class_id

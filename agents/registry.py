@@ -179,6 +179,34 @@ def _init_knowledge_graph_agent():
     register_agent(config)
 
 
+
+# ==================== 多智能体编排（Supervisor）====================
+
+def _init_supervisor_agent():
+    """
+    初始化 SupervisorAgent
+
+    与前面 5 个单 Agent 不同，它是编排层：
+      plan → (retrieve→answer | grade | path) → critic → finalize
+    统一入口 /api/agent，兼容旧的 /api/chat。
+    """
+    from api.agent_api import router as agent_router
+    from agent.graphs.supervisor_graph import build_supervisor_graph
+
+    config = AgentConfig(
+        name="supervisor",
+        description="多智能体编排 - 意图识别 + 教学班范围检索 + 引用作答 + 作业批改 + 学习路径 + 自检",
+        router=agent_router,
+        router_prefix="/api/agent",
+        build_graph_func=build_supervisor_graph,
+        tools=[],
+        system_prompt=(
+            "你是星枢平台的编排大脑：先判断学生请求的意图（答疑/批改/路径/评估），"
+            "再调度对应子流程；所有事实必须来自教学班绑定的教材与课件，并标注出处。"
+        ),
+    )
+    register_agent(config)
+
 # ==================== Agent 类型 → 初始化函数映射 ====================
 
 _INIT_MAP = {
@@ -187,6 +215,7 @@ _INIT_MAP = {
     "student_insight": _init_student_insight_agent,
     "question_analysis": _init_question_analysis_agent,
     "knowledge_graph": _init_knowledge_graph_agent,
+    "supervisor": _init_supervisor_agent,
 }
 
 

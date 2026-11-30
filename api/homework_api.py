@@ -7,13 +7,17 @@ HomeworkAgent API 路由
 - file_content：Markdown 格式作业文件
 """
 
+import html
 import logging
 import os
-from fastapi import APIRouter, HTTPException, Query
+import re
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from typing import Optional
 from pydantic import BaseModel
 
+from api.deps import Principal, assert_student_self, require_login
+from api.errors import AppError
 from models.schemas import (
     ChatRequest,
     ChatResponse,
@@ -21,6 +25,7 @@ from models.schemas import (
     SessionInfo,
 )
 from core import redis as redis_store
+from core.config import settings
 from service.chat_service import get_structured_response
 from agents import get_agent_config
 from agent.tools.rag_tool import search_knowledge_base
@@ -38,7 +43,10 @@ class PdfExportRequest(BaseModel):
 
 
 @router.post("/generate", response_model=ChatResponse)
-async def generate_homework(request: ChatRequest):
+async def generate_homework(
+    request: ChatRequest,
+    principal: Principal = Depends(require_login),
+):
     """
     生成作业（单智能体 + 结构化输出）
 
@@ -49,9 +57,16 @@ async def generate_homework(request: ChatRequest):
     - file_content（Markdown 格式作业文件）
     """
     try:
+        assert_student_self(principal, request.student_id)
         session_id = request.session_id
+        owner_id = str(request.student_id) if request.student_id is not None else (principal.owner_id or "")
         if not session_id:
-            session_id = await redis_store.create_session()
+            session_id = await redis_store.create_session(principal.tenant_id, request.class_id, owner_id)
+        else:
+            await redis_store.open_session(
+                principal.tenant_id, session_id,
+                owner_id=owner_id, is_admin=principal.is_admin, action="chat",
+            )
 
         # 构建带页数范围信息的消息
         message = request.message
@@ -108,7 +123,9 @@ async def generate_homework(request: ChatRequest):
             system_prompt=agent_config.system_prompt,
         )
 
-        last_id = await redis_store.get_last_message_id(session_id)
+        if result.get("degraded"):
+            warning = (warning + "；" if warning else "") + "结构化输出失败，已降级为纯文本，建议重试"
+        last_id = await redis_store.get_last_message_id(principal.tenant_id, session_id)
 
         return ChatResponse(
             response=result["introduction"],
@@ -117,58 +134,81 @@ async def generate_homework(request: ChatRequest):
             message_id=last_id,
             warning=warning,
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except AppError:
+        raise
+    except Exception as e:  # noqa: BLE001 - 内部细节只进日志
+        logger.exception("[homework] 作业生成失败")
+        raise AppError(
+            code="HOMEWORK_FAILED",
+            message="作业生成失败，请稍后重试",
+            status_code=500,
+            cause=e,
+        ) from e
 
 
 @router.get("/history/{session_id}", response_model=HistoryResponse)
 async def get_history(
     session_id: str,
-    limit: Optional[int] = Query(None, ge=1, le=100),
-    offset: Optional[int] = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    principal: Principal = Depends(require_login),
 ):
-    try:
-        messages = await redis_store.get_messages(session_id, limit=limit, offset=offset)
-        total_count = await redis_store.get_message_count(session_id)
-        return HistoryResponse(
-            session_id=session_id,
-            messages=messages,
-            total_count=total_count,
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    await redis_store.open_session(
+        principal.tenant_id, session_id,
+        owner_id=principal.owner_id or "", is_admin=principal.is_admin, action="read",
+    )
+    messages = await redis_store.get_messages(principal.tenant_id, session_id, limit=limit, offset=offset)
+    total_count = await redis_store.get_message_count(principal.tenant_id, session_id)
+    return HistoryResponse(
+        session_id=session_id,
+        messages=messages,
+        total_count=total_count,
+    )
 
 
 @router.get("/session/{session_id}/info", response_model=SessionInfo)
-async def get_session_info(session_id: str):
-    try:
-        info = await redis_store.get_session_info(session_id)
-        if not info:
-            raise HTTPException(status_code=404, detail="Session not found")
-        return SessionInfo(**info)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+async def get_session_info(
+    session_id: str,
+    principal: Principal = Depends(require_login),
+):
+    await redis_store.open_session(
+        principal.tenant_id, session_id,
+        owner_id=principal.owner_id or "", is_admin=principal.is_admin, action="read",
+    )
+    info = await redis_store.get_session_info(principal.tenant_id, session_id)
+    if not info:
+        raise AppError("SESSION_NOT_FOUND", "会话不存在", 404)
+    return SessionInfo(**info)
 
 
 @router.delete("/session/{session_id}")
-async def delete_session(session_id: str):
-    try:
-        success = await redis_store.delete_session(session_id)
-        if not success:
-            raise HTTPException(status_code=404, detail="Session not found")
-        return {"success": True, "message": "Session deleted successfully"}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+async def delete_session(
+    session_id: str,
+    principal: Principal = Depends(require_login),
+):
+    await redis_store.open_session(
+        principal.tenant_id, session_id,
+        owner_id=principal.owner_id or "", is_admin=principal.is_admin, action="delete",
+    )
+    success = await redis_store.delete_session(principal.tenant_id, session_id)
+    if not success:
+        raise AppError("SESSION_NOT_FOUND", "会话不存在", 404)
+    return {"success": True, "message": "Session deleted successfully"}
 
 
 # ==================== PDF 导出 ====================
 
-EXPORT_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "exports")
+EXPORT_DIR = (
+    settings.EXPORT_DIR
+    if os.path.isabs(settings.EXPORT_DIR)
+    else os.path.join(os.path.dirname(os.path.dirname(__file__)), settings.EXPORT_DIR)
+)
 os.makedirs(EXPORT_DIR, exist_ok=True)
+
+# 只允许「8 位十六进制 + .pdf/.html」，从根上杜绝目录穿越
+_SAFE_FILENAME = re.compile(r"^[0-9a-f]{8}\.(pdf|html)$")
 
 
 @router.post("/export-pdf")
@@ -184,7 +224,7 @@ async def export_pdf(request: PdfExportRequest):
         except ImportError:
             html_content = _simple_md_to_html(request.content)
 
-        full_html = _build_html_page(request.title, html_content)
+        full_html = _build_html_page(html.escape(request.title), html_content)
 
         import uuid
         filename = f"{uuid.uuid4().hex[:8]}.pdf"
@@ -210,10 +250,17 @@ async def export_pdf(request: PdfExportRequest):
 
 @router.get("/download/{filename}")
 async def download_file(filename: str):
-    """下载导出的文件"""
-    filepath = os.path.join(EXPORT_DIR, filename)
+    """下载导出的文件（P0 追加修复：文件名白名单 + 路径包含校验，防目录穿越）"""
+    if not _SAFE_FILENAME.match(filename):
+        raise AppError("INVALID_FILENAME", "文件名不合法", 400)
+
+    filepath = os.path.realpath(os.path.join(EXPORT_DIR, filename))
+    export_root = os.path.realpath(EXPORT_DIR)
+    if not filepath.startswith(export_root + os.sep):
+        raise AppError("INVALID_FILENAME", "文件名不合法", 400)
+
     if not os.path.exists(filepath):
-        raise HTTPException(status_code=404, detail="文件不存在")
+        raise AppError("FILE_NOT_FOUND", "文件不存在", 404)
     media_type = "application/pdf" if filename.endswith(".pdf") else "text/html"
     return FileResponse(path=filepath, filename=filename, media_type=media_type)
 

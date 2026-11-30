@@ -17,8 +17,13 @@ import httpx
 from langchain.tools import tool
 
 from core.config import settings
+from core.discovery import service_url
 
 logger = logging.getLogger(__name__)
+
+
+class RetrievalError(RuntimeError):
+    """检索服务异常（区别于"确实没有命中"）——上层据此返回降级提示而不是"没有资料" """
 
 # 教材检索默认相似度下限：过低会把无关片段塞给模型，反而助长幻觉
 DEFAULT_MIN_SCORE = 0.3
@@ -32,12 +37,12 @@ async def _post_json(url: str, payload: dict, timeout: float = 30.0) -> Optional
             return resp.json()
     except Exception as e:
         logger.error(f"[class_rag] POST {url} 失败: {type(e).__name__}: {e}")
-        return None
+        raise RetrievalError(f"检索服务不可用: {type(e).__name__}") from e
 
 
 async def _get_class_courses(class_id: int) -> List[Dict[str, Any]]:
     """获取教学班关联的全部课程"""
-    url = f"{settings.XS_COURSE_BASE_URL}/api/classes/{class_id}/courses"
+    url = f"{service_url('xs-course')}/api/classes/{class_id}/courses"
     try:
         async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
             resp = await client.get(url)
@@ -54,7 +59,7 @@ async def _get_class_courses(class_id: int) -> List[Dict[str, Any]]:
 
 async def _get_class_bound_textbooks(class_id: int) -> List[Dict[str, Any]]:
     """获取管理员教材库中绑定到该教学班、且已解析完成的教材"""
-    url = f"{settings.XS_DATA_BASE_URL}/api/textbooks"
+    url = f"{service_url('xs-book')}/api/textbooks"
     try:
         async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
             resp = await client.get(url, params={"classId": class_id, "page": 1, "size": 100})
@@ -112,17 +117,24 @@ async def retrieve_class_knowledge(
     # 用教材库标题校正切片里的历史标题，避免出现改名前后的不一致
     title_map = {t["textbookId"]: t["textbookTitle"] for t in textbooks}
 
-    url = f"{settings.XS_DATA_BASE_URL}/api/textbooks/search"
+    url = f"{service_url('xs-book')}/api/textbooks/search"
+    # R3：一次请求覆盖本教学班全部教材（消除逐教材串行 N+1 与重复 embedding）
+    ids = [tb["textbookId"] for tb in textbooks if tb.get("textbookId")]
+    payload = {
+        "query": query,
+        "topK": top_k,
+        "textbookIds": ids,
+        "mode": "hybrid",
+        "minScore": DEFAULT_MIN_SCORE if min_score is None else min_score,
+        "tenantId": str(settings.TENANT_DEFAULT_ID),
+    }
+    body = await _post_json(url, payload)
     all_results: List[Dict[str, Any]] = []
-    for tb in textbooks:
-        payload = {"query": query, "topK": top_k, "textbookId": tb["textbookId"]}
-        payload["minScore"] = DEFAULT_MIN_SCORE if min_score is None else min_score
-        body = await _post_json(url, payload)
-        if not body or body.get("code") != 200:
-            continue
+    if body and body.get("code") == 200:
         for r in body.get("data") or []:
-            r["_textbookId"] = tb["textbookId"]
-            r["textbookTitle"] = title_map.get(tb["textbookId"]) or r.get("textbookTitle")
+            tb_id = r.get("textbookId")
+            r["_textbookId"] = tb_id
+            r["textbookTitle"] = title_map.get(tb_id) or r.get("textbookTitle")
             all_results.append(r)
 
     all_results.sort(key=lambda r: r.get("score", 0.0), reverse=True)
@@ -155,7 +167,7 @@ async def retrieve_class_courseware(
     if not course_ids:
         return []
 
-    url = f"{settings.XS_DATA_BASE_URL}/api/courseware/search"
+    url = f"{service_url('xs-book')}/api/courseware/search"
     all_results: List[Dict[str, Any]] = []
     for cid in course_ids:
         payload = {"query": query, "topK": top_k, "textbookId": str(cid)}

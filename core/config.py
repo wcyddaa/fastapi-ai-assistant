@@ -31,8 +31,50 @@ class Settings(BaseSettings):
 
     # ========== 会话配置 ==========
     MAX_HISTORY_LENGTH: int = 50
+    # 历史上下文 token 预算（P1-5：按预算裁剪，而不是无限追加）
+    HISTORY_TOKEN_BUDGET: int = 3000
+
+    # ========== RAG 检索参数 ==========
+    # 检索模式：dense=纯向量；hybrid=向量+关键词 RRF（默认）；keyword=纯 BM25
+    RAG_MODE: str = "hybrid"
+    # 单次检索保留的证据条数
+    RAG_TOP_K: int = 6
+    # 证据 token 预算（R10）：超出即裁剪，避免顶满上下文
+    RAG_EVIDENCE_TOKEN_BUDGET: int = 2600
+
+    # ========== 安全与鉴权 ==========
+    # 管理密钥：非空时才开放「会话列表 / 跨人删除」等管理接口
+    ADMIN_API_KEY: str = ""
+    # 默认租户（星枢单租户部署固定为 1；多租户上线后由鉴权结果覆盖）
+    TENANT_DEFAULT_ID: int = 1
+    # CORS 白名单（逗号分隔）；禁止使用 "*" 搭配 allow_credentials
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
+    # 作业导出目录（下载文件名必须校验，防目录穿越）
+    EXPORT_DIR: str = "exports"
+
+    # ========== 配置中心 Nacos（留空=不启用；环境变量 > Nacos > 本地） ==========
+    NACOS_SERVER: str = ""
+    NACOS_NAMESPACE: str = ""
+    NACOS_GROUP: str = "DEFAULT_GROUP"
+    NACOS_DATA_ID: str = "fastapi-ai-assistant.json"
+    NACOS_USERNAME: str = ""
+    NACOS_PASSWORD: str = ""
+    NACOS_TIMEOUT_SECONDS: float = 3.0
+    # 服务自身注册到 Nacos 用的 IP（本机部署 127.0.0.1；多机改成内网 IP）
+    SERVICE_IP: str = "127.0.0.1"
+    # 本服务端口（注册为 ai-assistant，供 Java 侧用 http://ai-assistant 调用）
+    AI_PORT: int = 8000
+    # Nacos 开启鉴权时的 accessToken（可留空）
+    NACOS_ACCESS_TOKEN: str = ""
+    # Nacos 3.x 发布配置所需的服务端身份（1.x/2.x 可留空）
+    NACOS_SERVER_IDENTITY_KEY: str = ""
+    NACOS_SERVER_IDENTITY_VALUE: str = ""
+
+    # ========== xs-auth 认证服务（令牌核验） ==========
+    XS_AUTH_BASE_URL: str = "http://localhost:8081"
 
     # ========== xs-config 配置服务地址 ==========
+    XS_USER_BASE_URL: str = "http://localhost:8080"
     XS_CONFIG_BASE_URL: str = "http://localhost:8086"
     # 内部服务令牌（调用 xs-config 内部接口时携带）
     XS_INTERNAL_TOKEN: str = "xingshu-internal-2026"
@@ -50,6 +92,12 @@ class Settings(BaseSettings):
 
     # ========== xs-exam 作业服务配置 ==========
     XS_EXAM_BASE_URL: str = "http://localhost:8084"
+
+    # ========== xs-data 数据统计服务 ==========
+    XS_DATASVC_BASE_URL: str = "http://localhost:8085"
+
+    # ========== xs-notification 通知服务 ==========
+    XS_NOTIFICATION_BASE_URL: str = "http://localhost:8088"
 
     class Config:
         env_file = ".env"

@@ -1,0 +1,62 @@
+[
+  {
+    "id": "q01",
+    "query": "什么是大语言模型的幻觉",
+    "expect": {"page": 12, "keywords": ["幻觉", "hallucination"]},
+    "note": "概念题：期望命中教材概念定义段"
+  },
+  {
+    "id": "q02",
+    "query": "向量检索中余弦相似度的含义",
+    "expect": {"page": 45, "keywords": ["余弦相似度", "cosine"]},
+    "note": "检索/表示学习基础"
+  },
+  {
+    "id": "q03",
+    "query": "RAG 的检索增强生成流程",
+    "expect": {"page": 88, "keywords": ["检索", "增强", "生成"]},
+    "note": "系统架构题"
+  },
+  {
+    "id": "q04",
+    "query": "提示词注入是什么，怎么防",
+    "expect": {"page": 132, "keywords": ["提示词注入", "prompt injection"]},
+    "note": "安全题"
+  },
+  {
+    "id": "q05",
+    "query": "大模型微调与提示工程的区别",
+    "expect": {"page": 156, "keywords": ["微调", "提示工程"]},
+    "note": "对比题"
+  },
+  {
+    "id": "q06",
+    "query": "AI 伦理中的算法偏见",
+    "expect": {"page": 201, "keywords": ["偏见", "公平"]},
+    "note": "人文交叉题"
+  },
+  {
+    "id": "q07",
+    "query": "知识图谱的实体与关系",
+    "expect": {"page": 230, "keywords": ["实体", "关系", "知识图谱"]},
+    "note": "知识表示"
+  },
+  {
+    "id": "q08",
+    "query": "token 与上下文窗口限制",
+    "expect": {"page": 77, "keywords": ["token", "上下文"]},
+    "note": "工程约束题"
+  },
+  {
+    "id": "q09",
+    "query": "如何评估大模型回答质量",
+    "expect": {"page": 260, "keywords": ["评估", "基准"]},
+    "note": "评测题"
+  },
+  {
+    "id": "q10",
+    "query": "多模态模型能做什么",
+    "expect": {"page": 280, "keywords": ["多模态", "图像"]},
+    "note": "趋势题"
+  }
+]

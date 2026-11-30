@@ -26,7 +26,11 @@ AGENT_META: dict[str, dict] = {
         "description": "提问分析助手 - 分析学生最近20条对话的提问倾向",
         "prefix": "/api/question-analysis",
     },
-    "knowledge_graph": {
+    "supervisor": {
+        "name": "supervisor",
+        "description": "多智能体编排 - 意图识别 + 教学班范围检索 + 引用作答 + 作业批改 + 学习路径 + 自检",
+        "prefix": "/api/agent",
+    },    "knowledge_graph": {
         "name": "knowledge_graph",
         "description": "知识图谱助手 - 从课件、学生提问与作业错误中抽取知识点与关系",
         "prefix": "/api/knowledge-graph",

@@ -1,6 +1,5 @@
-"""API 路由包"""
+"""API 路由包（刻意不在这里 import 路由）
 
-from api.chat_api import router as chat_router
-from api.homework_api import router as homework_router
-
-__all__ = ["chat_router", "homework_router"]
+导入 `api` 包不应该顺带加载所有路由：那会让 `api.errors` 反过来依赖 `chat_api`，
+形成 core → api → core 的循环导入。路由由 `main.py` 显式挂载。
+"""

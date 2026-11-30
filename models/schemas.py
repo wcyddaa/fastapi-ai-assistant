@@ -26,9 +26,17 @@ class ChatRequest(BaseModel):
 
 
 class BatchChatRequest(BaseModel):
-    """批量聊天请求数据模型"""
+    """批量聊天请求数据模型
+
+    注意：`class_id` 与 `agent_name` 必填——批量接口曾因缺失这两项而绕过
+    教学班隔离与 token 配额（P0-5），现与单条发送使用同一套校验。
+    """
     messages: List[Message] = Field(..., min_length=1, description="消息列表")
     session_id: Optional[str] = Field(None, description="会话ID，可选")
+    class_id: Optional[int] = Field(None, description="教学班ID（必填）")
+    agent_name: Optional[str] = Field(None, description="教学班智能体名称（必填）")
+    student_id: Optional[int] = Field(None, description="学生ID，用于记录提问与会话归属")
+    student_name: Optional[str] = Field(None, description="学生姓名")
 
 
 class SourceRef(BaseModel):

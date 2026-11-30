@@ -4,6 +4,7 @@ xs-learning 学习服务客户端 - 记录学生提问
 import logging
 import httpx
 from core.config import settings
+from core.discovery import service_url
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +33,7 @@ async def log_student_question(
     Returns:
         是否记录成功
     """
-    url = f"{settings.XS_LEARNING_BASE_URL}/api/question-log"
+    url = f"{service_url('xs-learning')}/api/question-log"
     payload = {
         "classId": class_id,
         "studentId": student_id,

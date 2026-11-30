@@ -19,3 +19,7 @@ env/
 
 # 日志文件
 *.log
+# 临时导出与分享产物
+.trae-html-share-packages/
+exports/
+

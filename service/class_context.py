@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from core.config import settings
+from core.discovery import service_url
 
 logger = logging.getLogger(__name__)
 
@@ -40,24 +41,24 @@ def _api_get(url: str, params: Optional[dict] = None, timeout: float = 10.0) -> 
 
 
 def _fetch_class_info(class_id: int) -> Dict[str, Any]:
-    data = _api_get(f"{settings.XS_COURSE_BASE_URL}/api/classes/{class_id}")
+    data = _api_get(f"{service_url('xs-course')}/api/classes/{class_id}")
     return data or {}
 
 
 def _fetch_class_students(class_id: int) -> List[Dict[str, Any]]:
-    data = _api_get(f"{settings.XS_COURSE_BASE_URL}/api/classes/{class_id}/students")
+    data = _api_get(f"{service_url('xs-course')}/api/classes/{class_id}/students")
     return data or []
 
 
 def _fetch_class_courses(class_id: int) -> List[Dict[str, Any]]:
-    data = _api_get(f"{settings.XS_COURSE_BASE_URL}/api/classes/{class_id}/courses")
+    data = _api_get(f"{service_url('xs-course')}/api/classes/{class_id}/courses")
     return data or []
 
 
 def _fetch_class_textbooks(class_id: int) -> List[Dict[str, Any]]:
     """教学班绑定的教材（多对多绑定，只取解析完成的教材）"""
     data = _api_get(
-        f"{settings.XS_DATA_BASE_URL}/api/textbooks",
+        f"{service_url('xs-book')}/api/textbooks",
         params={"classId": class_id, "page": 1, "size": 100},
         timeout=15.0,
     )
@@ -82,7 +83,7 @@ def _fetch_class_textbooks(class_id: int) -> List[Dict[str, Any]]:
 
 def _fetch_textbook_outline(textbook_id: str) -> List[str]:
     """教材目录摘要（解析目录页得到的章节标题），失败返回空列表"""
-    data = _api_get(f"{settings.XS_DATA_BASE_URL}/api/textbooks/{textbook_id}/outline", timeout=15.0)
+    data = _api_get(f"{service_url('xs-book')}/api/textbooks/{textbook_id}/outline", timeout=15.0)
     if not data:
         return []
     return [c for c in (data.get("chapters") or []) if c]

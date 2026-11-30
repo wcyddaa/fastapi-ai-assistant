@@ -1,230 +1,293 @@
-"""
-Redis 客户端 - 共享会话存储
+"""会话存储（Redis）——唯一的会话数据入口
 
-提供基于 Redis 的会话持久化，替代内存的 defaultdict。
-支持多实例共享会话，是实现无状态化和 K8s 水平扩展的基础。
+设计说明（用大白话）：
+- Redis 只存"活着的会话"，到期自动消失；不落库、不持久化，这是刻意的。
+- 一个会话 = 一份 meta（谁、哪个班、什么时候）+ 一串消息；消息正文单独存，方便以后改一条（流式输出用得上）。
+- 键名带租户，避免不同学校/班级串号。
+- `open_session()` 是唯一的"开门"入口：校验会话存在 + 是不是你的，两个路由都调它，不再各写一遍。
 """
 
-import json
+from __future__ import annotations
+
+import logging
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
-from typing import List, Optional, Dict, Any
+from typing import Any, Dict, List, Optional
 
 from redis.asyncio import Redis as AsyncRedis
 
+from core.errors import AppError
 from core.config import settings
 from models.schemas import Message
 
+logger = logging.getLogger(__name__)
 
-# 全局 Redis 连接池
-_redis_pool: Optional[AsyncRedis] = None
+_redis: Optional[AsyncRedis] = None
 
 
 async def get_redis() -> AsyncRedis:
-    """获取 Redis 连接（单例连接池）"""
-    global _redis_pool
-    if _redis_pool is None:
-        _redis_pool = AsyncRedis(
+    global _redis
+    if _redis is None:
+        _redis = AsyncRedis(
             host=settings.REDIS_HOST,
             port=settings.REDIS_PORT,
             db=settings.REDIS_DB,
             password=settings.REDIS_PASSWORD or None,
-            decode_responses=True,  # 自动解码为字符串
-            protocol=2,  # 使用 RESP2 协议，兼容 Redis 3.x（RESP3 的 HELLO 命令需要 Redis 6+）
+            decode_responses=True,
+            protocol=2,  # Redis 3.x 兼容
         )
-    return _redis_pool
+    return _redis
 
 
-async def close_redis():
-    """关闭 Redis 连接"""
-    global _redis_pool
-    if _redis_pool:
-        await _redis_pool.close()
-        _redis_pool = None
+async def close_redis() -> None:
+    global _redis
+    if _redis:
+        await _redis.aclose()
+        _redis = None
 
 
-# ==================== 会话管理 ====================
-
-def _messages_key(session_id: str) -> str:
-    return f"session:{session_id}:messages"
-
-
-def _meta_key(session_id: str) -> str:
-    return f"session:{session_id}:meta"
+async def ping() -> bool:
+    try:
+        return bool(await (await get_redis()).ping())
+    except Exception:  # noqa: BLE001 - 探针不抛异常
+        return False
 
 
-async def create_session() -> str:
-    """创建新会话，返回 session_id"""
-    session_id = str(uuid.uuid4())
+# ==================== 键 ====================
+
+def _meta(tenant_id: int, sid: str) -> str:
+    return f"sess:{tenant_id}:{sid}:meta"
+
+
+def _list(tenant_id: int, sid: str) -> str:
+    return f"sess:{tenant_id}:{sid}:msgs"
+
+
+def _msg(tenant_id: int, sid: str, mid: str) -> str:
+    return f"msg:{tenant_id}:{sid}:{mid}"
+
+
+def _index(tenant_id: int) -> str:
+    return f"tenant:{tenant_id}:sessions"
+
+
+@dataclass(frozen=True)
+class SessionMeta:
+    tenant_id: int
+    session_id: str
+    class_id: Optional[int]
+    owner_id: str
+    created_at: str
+    updated_at: str
+    message_count: int
+
+
+# ==================== 会话 ====================
+
+async def create_session(
+    tenant_id: int,
+    class_id: Optional[int] = None,
+    owner_id: Optional[str] = None,
+) -> str:
+    sid = str(uuid.uuid4())
     redis = await get_redis()
-
     now = datetime.now().isoformat()
-    # 使用显式 field/value 形式，兼容不同版本的 redis 客户端（mapping 形式在部分版本会报参数错误）
-    await redis.hset(_meta_key(session_id), "created_at", now)
-    await redis.hset(_meta_key(session_id), "updated_at", now)
-    await redis.hset(_meta_key(session_id), "message_count", "0")
-    await redis.expire(_meta_key(session_id), settings.REDIS_SESSION_TTL)
-    await redis.expire(_messages_key(session_id), settings.REDIS_SESSION_TTL)
+    await redis.hset(_meta(tenant_id, sid), mapping={
+        "tenant_id": str(tenant_id),
+        "session_id": sid,
+        "class_id": "" if class_id is None else str(class_id),
+        "owner_id": (owner_id or "").strip(),
+        "created_at": now,
+        "updated_at": now,
+        "message_count": "0",
+    })
+    await redis.expire(_meta(tenant_id, sid), settings.REDIS_SESSION_TTL)
+    await redis.zadd(_index(tenant_id), {sid: datetime.now().timestamp()})
+    await redis.expire(_index(tenant_id), settings.REDIS_SESSION_TTL)
+    return sid
 
-    return session_id
+
+async def get_session_meta(tenant_id: int, sid: str) -> Optional[SessionMeta]:
+    raw = await (await get_redis()).hgetall(_meta(tenant_id, sid))
+    if not raw:
+        return None
+    class_id = raw.get("class_id") or ""
+    return SessionMeta(
+        tenant_id=int(raw.get("tenant_id") or tenant_id),
+        session_id=raw.get("session_id") or sid,
+        class_id=int(class_id) if class_id else None,
+        owner_id=raw.get("owner_id") or "",
+        created_at=raw.get("created_at") or "",
+        updated_at=raw.get("updated_at") or "",
+        message_count=int(raw.get("message_count") or 0),
+    )
 
 
-async def append_message(session_id: str, message: Message):
-    """追加消息到会话"""
+async def open_session(
+    tenant_id: int,
+    sid: str,
+    *,
+    owner_id: str = "",
+    is_admin: bool = False,
+    action: str = "read",
+) -> SessionMeta:
+    """唯一的会话开门入口：不存在 / 不是你的 / 不是管理员 => 404（不暴露存在性）"""
+    meta = await get_session_meta(tenant_id, sid)
+    if meta is None:
+        raise AppError("SESSION_NOT_FOUND", "会话不存在", 404)
+
+    if is_admin:
+        return meta
+
+    owner_id = (owner_id or "").strip()
+    if owner_id and meta.owner_id and owner_id == meta.owner_id:
+        return meta
+
+    logger.info("session denied action=%s sid=%s", action, sid[:8])
+    raise AppError("SESSION_NOT_FOUND", "会话不存在", 404)
+
+
+# ==================== 消息 ====================
+
+async def append_message(tenant_id: int, sid: str, message: Message) -> str:
+    """追加一条消息；超过 MAX_HISTORY_LENGTH 自动裁掉最旧的（Redis 里不无限涨）"""
     redis = await get_redis()
-    msg_key = _messages_key(session_id)
-    meta_key = _meta_key(session_id)
+    message.message_id = message.message_id or str(uuid.uuid4())
+    message.timestamp = message.timestamp or datetime.now()
 
-    # 确保消息有 ID 和时间戳
-    if not message.message_id:
-        message.message_id = str(uuid.uuid4())
-    if not message.timestamp:
-        message.timestamp = datetime.now()
+    await redis.hset(_msg(tenant_id, sid, message.message_id), mapping={
+        "role": message.role,
+        "content": message.content,
+        "timestamp": message.timestamp.isoformat(),
+        "message_id": message.message_id,
+    })
+    await redis.expire(_msg(tenant_id, sid, message.message_id), settings.REDIS_SESSION_TTL)
 
-    # 序列化并追加到 List
-    await redis.rpush(msg_key, message.model_dump_json())
-    await redis.expire(msg_key, settings.REDIS_SESSION_TTL)
+    await redis.rpush(_list(tenant_id, sid), message.message_id)
+    await redis.expire(_list(tenant_id, sid), settings.REDIS_SESSION_TTL)
+    await _trim(tenant_id, sid, max(int(settings.MAX_HISTORY_LENGTH), 2))
 
-    # 更新元信息
-    await redis.hset(meta_key, "updated_at", datetime.now().isoformat())
-    await redis.hincrby(meta_key, "message_count", 1)
-    await redis.expire(meta_key, settings.REDIS_SESSION_TTL)
+    now = datetime.now()
+    await redis.hset(_meta(tenant_id, sid), mapping={"updated_at": now.isoformat()})
+    await redis.hincrby(_meta(tenant_id, sid), "message_count", 1)
+    await redis.expire(_meta(tenant_id, sid), settings.REDIS_SESSION_TTL)
+    await redis.zadd(_index(tenant_id), {sid: now.timestamp()})
+    return message.message_id
+
+
+async def _trim(tenant_id: int, sid: str, keep: int) -> None:
+    redis = await get_redis()
+    key = _list(tenant_id, sid)
+    total = await redis.llen(key)
+    if total <= keep:
+        return
+    stale = await redis.lrange(key, 0, total - keep - 1)
+    await redis.ltrim(key, -keep, -1)
+    if stale:
+        await redis.delete(*[_msg(tenant_id, sid, mid) for mid in stale])
 
 
 async def get_messages(
-    session_id: str,
+    tenant_id: int,
+    sid: str,
     limit: Optional[int] = None,
     offset: int = 0,
 ) -> List[Message]:
-    """获取会话历史消息"""
     redis = await get_redis()
-    msg_key = _messages_key(session_id)
-
-    if not await redis.exists(msg_key):
+    ids = await (redis.lrange(_list(tenant_id, sid), offset, offset + limit - 1) if limit
+                 else redis.lrange(_list(tenant_id, sid), offset, -1))
+    if not ids:
         return []
 
-    if limit is not None:
-        start = offset
-        end = offset + limit - 1
-        items = await redis.lrange(msg_key, start, end)
-    else:
-        items = await redis.lrange(msg_key, offset, -1)
+    pipe = redis.pipeline()
+    for mid in ids:
+        pipe.hgetall(_msg(tenant_id, sid, mid))
+    rows = await pipe.execute()
 
-    messages = []
-    for item in items:
-        try:
-            data = json.loads(item)
-            messages.append(Message(**data))
-        except (json.JSONDecodeError, Exception):
+    result: List[Message] = []
+    for row in rows:
+        if not row:
             continue
+        try:
+            result.append(Message(
+                role=row.get("role", "user"),
+                content=row.get("content", ""),
+                timestamp=datetime.fromisoformat(row["timestamp"]) if row.get("timestamp") else datetime.now(),
+                message_id=row.get("message_id"),
+            ))
+        except Exception:  # noqa: BLE001 - 单条坏数据不影响整段历史
+            logger.warning("skip bad message sid=%s", sid[:8])
+    return result
 
-    return messages
 
-
-async def get_message_count(session_id: str) -> int:
-    """获取会话消息数"""
-    redis = await get_redis()
-    meta_key = _meta_key(session_id)
-    count = await redis.hget(meta_key, "message_count")
+async def get_message_count(tenant_id: int, sid: str) -> int:
+    count = await (await get_redis()).hget(_meta(tenant_id, sid), "message_count")
     return int(count) if count else 0
 
 
-async def get_last_message_id(session_id: str) -> Optional[str]:
-    """获取最后一条消息的 ID"""
-    messages = await get_messages(session_id, limit=1, offset=0)
-    # 注意：lrange 按索引，最后一条是 -1
-    redis = await get_redis()
-    msg_key = _messages_key(session_id)
-    last = await redis.lindex(msg_key, -1)
-    if last:
-        try:
-            data = json.loads(last)
-            return data.get("message_id")
-        except json.JSONDecodeError:
-            pass
-    return None
+async def get_last_message_id(tenant_id: int, sid: str) -> Optional[str]:
+    return await (await get_redis()).lindex(_list(tenant_id, sid), -1)
 
 
-async def get_session_info(session_id: str) -> Optional[Dict[str, Any]]:
-    """获取会话信息"""
-    redis = await get_redis()
-    meta_key = _meta_key(session_id)
-
-    if not await redis.exists(meta_key):
+async def get_session_info(tenant_id: int, sid: str) -> Optional[Dict[str, Any]]:
+    meta = await get_session_meta(tenant_id, sid)
+    if meta is None:
         return None
-
-    meta = await redis.hgetall(meta_key)
     return {
-        "session_id": session_id,
-        "created_at": meta.get("created_at", ""),
-        "updated_at": meta.get("updated_at", ""),
-        "message_count": int(meta.get("message_count", 0)),
+        "session_id": meta.session_id,
+        "created_at": meta.created_at,
+        "updated_at": meta.updated_at,
+        "message_count": meta.message_count,
     }
 
 
-async def delete_session(session_id: str) -> bool:
-    """删除会话"""
+async def delete_session(tenant_id: int, sid: str) -> bool:
     redis = await get_redis()
-    keys = [_messages_key(session_id), _meta_key(session_id)]
-    deleted = await redis.delete(*keys)
-    return deleted > 0
+    if await get_session_meta(tenant_id, sid) is None:
+        return False
+    ids = await redis.lrange(_list(tenant_id, sid), 0, -1)
+    await redis.delete(_meta(tenant_id, sid), _list(tenant_id, sid),
+                       *[_msg(tenant_id, sid, mid) for mid in ids])
+    await redis.zrem(_index(tenant_id), sid)
+    return True
 
 
-async def delete_message(session_id: str, message_id: str) -> bool:
-    """删除指定消息"""
+async def delete_message(tenant_id: int, sid: str, message_id: str) -> bool:
     redis = await get_redis()
-    msg_key = _messages_key(session_id)
+    if not await redis.lrem(_list(tenant_id, sid), 1, message_id):
+        return False
+    await redis.delete(_msg(tenant_id, sid, message_id))
+    await redis.hincrby(_meta(tenant_id, sid), "message_count", -1)
+    return True
 
-    # 遍历查找并删除
-    messages = await redis.lrange(msg_key, 0, -1)
-    for item in messages:
-        try:
-            data = json.loads(item)
-            if data.get("message_id") == message_id:
-                await redis.lrem(msg_key, 1, item)
-                await redis.hincrby(_meta_key(session_id), "message_count", -1)
-                return True
-        except json.JSONDecodeError:
+
+async def list_sessions(
+    tenant_id: int,
+    page: int = 1,
+    page_size: int = 20,
+    class_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """会话列表（管理用）：ZSET 按更新时间倒序，最多扫 500 条"""
+    redis = await get_redis()
+    ids = await redis.zrevrange(_index(tenant_id), 0, 499)
+    rows: List[Dict[str, Any]] = []
+    for sid in ids:
+        meta = await get_session_meta(tenant_id, sid)
+        if meta is None or (class_id is not None and meta.class_id != class_id):
             continue
-    return False
-
-
-async def get_all_sessions(page: int = 1, page_size: int = 20) -> List[Dict[str, Any]]:
-    """获取所有会话列表（扫描 Redis key）"""
-    redis = await get_redis()
-    pattern = "session:*:meta"
-    cursor = 0
-    all_sessions = []
-
-    while True:
-        cursor, keys = await redis.scan(cursor, match=pattern, count=100)
-        for key in keys:
-            meta = await redis.hgetall(key)
-            session_id = key.replace("session:", "").replace(":meta", "")
-            all_sessions.append({
-                "session_id": session_id,
-                "created_at": meta.get("created_at", ""),
-                "updated_at": meta.get("updated_at", ""),
-                "message_count": int(meta.get("message_count", 0)),
-            })
-        if cursor == 0:
-            break
-
-    all_sessions.sort(key=lambda x: x["updated_at"], reverse=True)
-
+        rows.append({
+            "session_id": meta.session_id,
+            "created_at": meta.created_at,
+            "updated_at": meta.updated_at,
+            "message_count": meta.message_count,
+        })
+    rows.sort(key=lambda r: r["updated_at"], reverse=True)
     start = (page - 1) * page_size
-    end = start + page_size
-    return all_sessions[start:end]
+    return rows[start:start + page_size]
 
 
-async def get_session_count() -> int:
-    """获取会话总数"""
-    redis = await get_redis()
-    cursor = 0
-    count = 0
-    while True:
-        cursor, keys = await redis.scan(cursor, match="session:*:meta", count=1000)
-        count += len(keys)
-        if cursor == 0:
-            break
-    return count
+async def count_sessions(tenant_id: int, class_id: Optional[int] = None) -> int:
+    if class_id is None:
+        return int(await (await get_redis()).zcard(_index(tenant_id)))
+    return len(await list_sessions(tenant_id, page=1, page_size=500, class_id=class_id))

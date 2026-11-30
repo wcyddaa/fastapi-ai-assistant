@@ -8,6 +8,7 @@ RAG 检索工具 - 调用 xs-data 服务进行语义搜索
 from typing import Optional
 from langchain.tools import tool
 from core.config import settings
+from core.discovery import service_url
 import httpx
 
 
@@ -34,7 +35,7 @@ async def search_knowledge_base(
     Returns:
         格式化后的搜索结果文本，包含教材标题、页码、段落编号、内容及相似度分数
     """
-    url = f"{settings.XS_DATA_BASE_URL}/api/textbooks/search"
+    url = f"{service_url('xs-book')}/api/textbooks/search"
     payload = {
         "query": query,
         "topK": top_k,
@@ -114,7 +115,7 @@ async def search_courseware(
     Returns:
         格式化后的搜索结果文本，包含课件标题、页码、内容及相似度分数
     """
-    url = f"{settings.XS_DATA_BASE_URL}/api/courseware/search"
+    url = f"{service_url('xs-book')}/api/courseware/search"
     payload = {
         "query": query,
         "topK": top_k,

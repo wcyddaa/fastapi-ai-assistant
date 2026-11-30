@@ -6,16 +6,18 @@
 """
 
 from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.memory import MemorySaver
 from typing import Callable, Dict, List, Tuple, Any
 
 
 class GraphBuilder:
-    """LangGraph 构建器工厂"""
+    """LangGraph 构建器工厂
+
+    不再挂 MemorySaver：会话历史由 Redis 提供、每轮全量重建输入，
+    内存 checkpoint 既没人用、又会按会话数增长（P1 清理）。
+    """
 
     def __init__(self, state_class):
         self.builder = StateGraph(state_class)
-        self._checkpointer = MemorySaver()
 
     def add_nodes(self, nodes: Dict[str, Callable]) -> "GraphBuilder":
         """批量添加节点"""
@@ -41,11 +43,7 @@ class GraphBuilder:
 
     def compile(self) -> Any:
         """编译图，返回 CompiledStateGraph"""
-        return self.builder.compile(
-            checkpointer=self._checkpointer,
-            interrupt_before=None,
-            interrupt_after=None,
-        )
+        return self.builder.compile()
 
 
 def build_graph_from_config(

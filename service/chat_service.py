@@ -13,6 +13,8 @@ from typing import List, Optional, Dict, Any
 from langchain_core.messages import HumanMessage, AIMessage
 
 from core import redis as redis_store
+from core.config import settings
+from core.tokens import count_tokens, trim_by_budget
 from core.config_client import get_llm_config, get_class_agent_config, report_agent_usage
 from models.schemas import Message
 from agents import get_agent_config
@@ -88,7 +90,7 @@ def _extract_usage_tokens(result: Dict[str, Any]) -> int:
     if messages:
         last = messages[-1]
         content = getattr(last, "content", "") or ""
-        return max(len(str(content)) // 4, 1)
+        return count_tokens(str(content))
     return 0
 
 
@@ -126,12 +128,12 @@ def _build_run_config(
     }
 
 
-async def _persist_messages(session_id: str, user_message: str, assistant_response: str):
-    """将对话消息持久化到 Redis"""
+async def _persist_messages(tenant_id: int, session_id: str, user_message: str, assistant_response: str):
+    """将对话消息持久化到 Redis（键名带租户，P0-2）"""
     user_msg = Message(role="user", content=user_message)
-    await redis_store.append_message(session_id, user_msg)
+    await redis_store.append_message(tenant_id, session_id, user_msg)
     assistant_msg = Message(role="assistant", content=assistant_response)
-    await redis_store.append_message(session_id, assistant_msg)
+    await redis_store.append_message(tenant_id, session_id, assistant_msg)
 
 
 async def get_response(
@@ -227,7 +229,10 @@ async def get_response(
         tools = [get_current_time, calculate, *make_class_rag_tools(class_id)]
 
     graph = config.build_graph_func(tools, final_system_prompt)
-    history = await redis_store.get_messages(session_id)
+    history = trim_by_budget(
+        await redis_store.get_messages(settings.TENANT_DEFAULT_ID, session_id),
+        settings.HISTORY_TOKEN_BUDGET,
+    )
 
     input_messages = _build_input_messages(history, llm_message, final_system_prompt)
     run_config = _build_run_config(
@@ -246,7 +251,7 @@ async def get_response(
             warning = "本班教材中未检索到与问题直接相关的内容，回答已标注为通用知识"
 
     # 历史里保存学生原始问题，不保存注入的检索块
-    await _persist_messages(session_id, message, response)
+    await _persist_messages(settings.TENANT_DEFAULT_ID, session_id, message, response)
 
     # 回写教学班智能体 token / 调用次数用量
     if runtime_config_id:
@@ -296,7 +301,10 @@ async def get_structured_response(
     graph = config.build_graph_func(config.tools, system_prompt)
 
     llm_config = await get_llm_config(agent_type)
-    history = await redis_store.get_messages(session_id)
+    history = trim_by_budget(
+        await redis_store.get_messages(settings.TENANT_DEFAULT_ID, session_id),
+        settings.HISTORY_TOKEN_BUDGET,
+    )
 
     input_messages = _build_input_messages(history, message, system_prompt)
     run_config = _build_run_config(config, system_prompt, session_id, agent_type, llm_config, config.tools)
@@ -309,11 +317,12 @@ async def get_structured_response(
     if not introduction and result.get("messages"):
         introduction = result["messages"][-1].content
 
-    await _persist_messages(session_id, message, introduction)
+    await _persist_messages(settings.TENANT_DEFAULT_ID, session_id, message, introduction)
 
     return {
         "introduction": introduction,
         "file_content": file_content,
         "file_type": result.get("file_type", "md"),
         "filename": result.get("filename", "作业.md"),
+        "degraded": result.get("degraded") or [],
     }

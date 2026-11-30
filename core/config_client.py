@@ -11,11 +11,12 @@ from typing import Optional, Dict, Any
 import httpx
 
 from core.config import settings
+from core.discovery import service_url
 
 logger = logging.getLogger(__name__)
 
 # xs-config 配置服务地址
-XS_CONFIG_BASE_URL = settings.XS_CONFIG_BASE_URL
+
 
 # 内部服务令牌（xs-config 内部接口鉴权）
 INTERNAL_HEADERS = {"X-Internal-Token": settings.XS_INTERNAL_TOKEN}
@@ -50,7 +51,7 @@ async def get_model_config(
     Returns:
         包含 modelName, baseUrl, apiKey, temperature, maxTokens 的字典
     """
-    url = f"{XS_CONFIG_BASE_URL}/api/model-config/agent-config"
+    url = f"{service_url('xs-config')}/api/model-config/agent-config"
     params = {"configType": config_type}
     if agent_name:
         params["agentName"] = agent_name
@@ -139,7 +140,7 @@ async def get_embedding_config(force_refresh: bool = False) -> Optional[Dict[str
 
 async def get_agent_names(config_type: str = "LLM") -> list[str]:
     """获取可用的智能体名称列表"""
-    url = f"{XS_CONFIG_BASE_URL}/api/model-config/agent-names"
+    url = f"{service_url('xs-config')}/api/model-config/agent-names"
     params = {"configType": config_type}
 
     try:
@@ -178,7 +179,7 @@ async def detect_and_clean_agents(config_type: str = "LLM") -> list[str]:
                 # trust_env=False：避免本机 HTTP_PROXY/HTTPS_PROXY 把 localhost 请求转发出去
                 async with httpx.AsyncClient(timeout=10.0, headers=INTERNAL_HEADERS, trust_env=False) as client:
                     # 删除数据库中不可用的智能体配置
-                    list_url = f"{XS_CONFIG_BASE_URL}/api/model-config/by-agent"
+                    list_url = f"{service_url('xs-config')}/api/model-config/by-agent"
                     resp = await client.get(list_url, params={
                         "configType": config_type,
                         "agentName": agent_name,
@@ -187,7 +188,7 @@ async def detect_and_clean_agents(config_type: str = "LLM") -> list[str]:
                     if body.get("code") == 200:
                         configs = body.get("data", [])
                         for config in configs:
-                            del_url = f"{XS_CONFIG_BASE_URL}/api/model-config/{config['id']}"
+                            del_url = f"{service_url('xs-config')}/api/model-config/{config['id']}"
                             await client.delete(del_url)
             except Exception as e:
                 logger.warning(f"清理无效智能体 {agent_name} 失败: {e}")
@@ -214,7 +215,7 @@ async def get_class_agent_config(
         tokenLimit, tokenUsed 等的字典；未配置返回 None。
         超出教师设定的 token/次数限额时抛出 QuotaExceededError。
     """
-    url = f"{XS_CONFIG_BASE_URL}/api/agent-class-config/runtime/{class_id}"
+    url = f"{service_url('xs-config')}/api/agent-class-config/runtime/{class_id}"
     params = {"agentName": agent_name} if agent_name else None
 
     try:
@@ -269,7 +270,7 @@ async def report_agent_usage(config_id: int, tokens: int) -> None:
     """向 xs-config 回写教学班智能体的 token / 调用次数用量"""
     if not config_id:
         return
-    url = f"{XS_CONFIG_BASE_URL}/api/agent-class-config/{config_id}/usage"
+    url = f"{service_url('xs-config')}/api/agent-class-config/{config_id}/usage"
     try:
         async with httpx.AsyncClient(timeout=5.0, headers=INTERNAL_HEADERS, trust_env=False) as client:
             await client.post(url, json={"tokens": max(int(tokens), 0)})
@@ -279,7 +280,7 @@ async def report_agent_usage(config_id: int, tokens: int) -> None:
 
 async def get_model_config_by_id(model_config_id: int) -> Optional[Dict[str, Any]]:
     """根据模型配置ID获取详情"""
-    url = f"{XS_CONFIG_BASE_URL}/api/model-config/{model_config_id}"
+    url = f"{service_url('xs-config')}/api/model-config/{model_config_id}"
     try:
         # trust_env=False：避免本机 HTTP_PROXY/HTTPS_PROXY 把 localhost 请求转发出去
         async with httpx.AsyncClient(timeout=10.0, headers=INTERNAL_HEADERS, trust_env=False) as client:
